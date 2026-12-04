@@ -6,12 +6,6 @@
   var DATA = window.HR_DATA || { availability: [], kpis: [] };
   var AUTOPLAY_MS = 8000;
 
-  try {
-    if (window.tableau && tableau.extensions) {
-      tableau.extensions.initializeAsync().catch(function () {});
-    }
-  } catch (e) { /* running outside Tableau */ }
-
   function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
 
   /* ---------- Hero counters ---------- */
@@ -194,21 +188,26 @@
 
   /* ---------- Data availability ---------- */
   var SCOPES = [['Workforce', 1], ['Time', 2], ['Safety', 3], ['C&B', 4]];
-  var total = DATA.availability.length;
-  $('#scopes').innerHTML = SCOPES.map(function (sc, i) {
-    var n = DATA.availability.filter(function (r) { return r[sc[1]]; }).length;
-    return '<div class="scope" style="animation-delay:' + i * 60 + 'ms"><strong>' + esc(sc[0]) + '<em>' + n + '</em></strong><small>of ' + total + ' countries</small><div class="bar"><span data-w="' + (total ? Math.round(n / total * 100) : 0) + '"></span></div></div>';
-  }).join('');
+  var AV = DATA.availability, total = 0, rows = [];
+  function setAvail(list) {
+    AV = list; total = AV.length;
+    rows = AV.slice().sort(function (a, b) {
+      var ca = a[1] + a[2] + a[3] + a[4], cb = b[1] + b[2] + b[3] + b[4];
+      return cb - ca || a[0].localeCompare(b[0]);
+    });
+    $('#stat-countries').textContent = AV.filter(function (r) { return r[1] || r[2] || r[3] || r[4]; }).length;
+    $('#scopes').innerHTML = SCOPES.map(function (sc, i) {
+      var n = AV.filter(function (r) { return r[sc[1]]; }).length;
+      return '<div class="scope" style="animation-delay:' + i * 60 + 'ms"><strong>' + esc(sc[0]) + '<em>' + n + '</em></strong><small>of ' + total + ' countries</small><div class="bar"><span data-w="' + (total ? Math.round(n / total * 100) : 0) + '"></span></div></div>';
+    }).join('');
+    animateBars();
+  }
   function animateBars() {
     $$('.bar span').forEach(function (b) { b.style.width = '0'; });
     setTimeout(function () { $$('.bar span').forEach(function (b) { b.style.width = b.dataset.w + '%'; }); }, 60);
   }
 
   var onlyData = false, avQ = '';
-  var rows = DATA.availability.slice().sort(function (a, b) {
-    var ca = a[1] + a[2] + a[3] + a[4], cb = b[1] + b[2] + b[3] + b[4];
-    return cb - ca || a[0].localeCompare(b[0]);
-  });
   function mark(v) { return v ? '<u>✔</u>' : '<u class="n">–</u>'; }
   function renderAvail() {
     var q = avQ.trim().toLowerCase();
@@ -226,6 +225,45 @@
   $('#av-only').addEventListener('click', function (e) {
     onlyData = !onlyData; e.currentTarget.setAttribute('aria-pressed', String(onlyData)); renderAvail();
   });
+
+  /* Live availability: read the validation fields of the workbook data source through the Tableau Extensions API.
+     Any failure keeps the snapshot from data.js. */
+  var SOURCE = 'HR_IMPACT';
+  var FIELDS = [['Country', 'country'], ['Validated Workforce', 'wf'], ['Validated Time', 'tm'], ['Validated Safety', 'sa'], ['Validated C&B', 'cb']];
+  function truthy(v) {
+    if (v && typeof v === 'object' && 'value' in v) v = v.value;
+    return v === true || /^(true|yes|1|✔)$/i.test(String(v));
+  }
+  function setSource(text, live) {
+    var el = $('#av-source');
+    el.textContent = text; el.className = live ? 'live' : '';
+  }
+  function loadLive() {
+    if (!(window.tableau && tableau.extensions)) return Promise.reject(new Error('Not running inside Tableau'));
+    return tableau.extensions.initializeAsync().then(function () {
+      return tableau.extensions.workbook.getAllDataSourcesAsync();
+    }).then(function (sources) {
+      var src = sources.filter(function (d) { return d.name === SOURCE; })[0];
+      if (!src || typeof src.queryAsync !== 'function') throw new Error('Data source "' + SOURCE + '" is unavailable');
+      return src.queryAsync({
+        fields: FIELDS.map(function (f) { return { fieldCaption: f[0], fieldAlias: f[1] }; }),
+        filters: []
+      });
+    }).then(function (res) {
+      if (!res || !Array.isArray(res.data) || !res.data.length) throw new Error('Empty response');
+      var map = {};
+      res.data.forEach(function (r) {
+        var c = r.country && typeof r.country === 'object' && 'value' in r.country ? r.country.value : r.country;
+        if (c === null || c === undefined || c === '') return;
+        c = String(c);
+        var cur = map[c] || (map[c] = [c, 0, 0, 0, 0]);
+        ['wf', 'tm', 'sa', 'cb'].forEach(function (k, i) { if (truthy(r[k])) cur[i + 1] = 1; });
+      });
+      var list = Object.keys(map).map(function (k) { return map[k]; });
+      if (!list.length) throw new Error('No countries returned');
+      return list;
+    });
+  }
 
   /* ---------- KPI definitions ---------- */
   var group = 'All', kQ = '';
@@ -258,7 +296,13 @@
   $('#kpi-search').addEventListener('input', function (e) { kQ = e.target.value; renderKpis(); });
 
   /* ---------- Init ---------- */
-  renderAvail(); renderGroups(); renderKpis();
+  setAvail(DATA.availability); renderAvail(); renderGroups(); renderKpis();
+  setSource('Snapshot of the validation table.', false);
+  loadLive().then(function (list) {
+    setAvail(list); renderAvail(); setSource('Live from the dashboard data source.', true);
+  }).catch(function (e) {
+    if (window.console) console.warn('HR Impact guide: live availability unavailable, using snapshot.', e);
+  });
   setPlaying(playing);
   var h = (location.hash || '').replace('#', '');
   if (h === 'avail' || h === 'defs') { moveInd(); showView(h); }
